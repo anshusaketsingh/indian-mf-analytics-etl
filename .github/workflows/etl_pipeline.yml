@@ -50,7 +50,7 @@ jobs:
 
       - name: Restore incremental Parquet cache
         if: ${{ github.event.inputs.refresh_mode != 'Full Refresh' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: data/
           key: mf-etl-cache-${{ github.run_id }}
@@ -70,6 +70,12 @@ jobs:
             --format parquet \
             --refresh-mode "$REFRESH_MODE" \
             --workers "$WORKERS"
+
+      - name: Save incremental Parquet cache
+        uses: actions/cache/save@v4
+        with:
+          path: data/
+          key: mf-etl-cache-${{ github.run_id }}
 
       - name: Publish Parquet outputs to rolling GitHub Release (latest-data)
         env:
