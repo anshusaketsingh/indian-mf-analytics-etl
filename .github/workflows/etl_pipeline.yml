@@ -2,8 +2,8 @@ name: Indian MF Analytics ETL
 
 on:
   schedule:
-    # Mon-Fri at 18:00 UTC (11:30 PM IST, after AMFI publishes daily NAVs)
-    - cron: "0 18 * * 1-5"
+    # Mon-Fri at 18:17 UTC (11:47 PM IST, after AMFI publishes daily NAVs; off-peak minute avoids :00 queue drops)
+    - cron: "17 18 * * 1-5"
   workflow_dispatch:
     inputs:
       refresh_mode:
