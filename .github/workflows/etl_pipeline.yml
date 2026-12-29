@@ -1,0 +1,112 @@
+name: Indian MF Analytics ETL
+
+on:
+  schedule:
+    # Mon-Fri at 18:00 UTC (11:30 PM IST, after AMFI publishes daily NAVs)
+    - cron: "0 18 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      refresh_mode:
+        description: "Cache refresh mode"
+        type: choice
+        default: "Partial Refresh"
+        options:
+          - "Partial Refresh"
+          - "Full Refresh"
+      start_date:
+        description: "Start date (YYYY-MM-DD)"
+        type: string
+        default: "2007-01-01"
+      workers:
+        description: "Parallel API worker threads"
+        type: string
+        default: "30"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: indian-mf-analytics-etl
+  cancel-in-progress: false
+
+jobs:
+  run-etl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install CI dependencies
+        run: pip install -r requirements-ci.txt
+
+      - name: Restore incremental Parquet cache
+        if: ${{ github.event.inputs.refresh_mode != 'Full Refresh' }}
+        uses: actions/cache@v4
+        with:
+          path: data/
+          key: mf-etl-cache-${{ github.run_id }}
+          restore-keys: |
+            mf-etl-cache-
+
+      - name: Run ETL pipeline (Parquet)
+        env:
+          CI: "true"
+          PYTHONUNBUFFERED: "1"
+          START_DATE: ${{ github.event.inputs.start_date || '2007-01-01' }}
+          REFRESH_MODE: ${{ github.event.inputs.refresh_mode || 'Partial Refresh' }}
+          WORKERS: ${{ github.event.inputs.workers || '30' }}
+        run: |
+          python src/main.py \
+            --start-date "$START_DATE" \
+            --format parquet \
+            --refresh-mode "$REFRESH_MODE" \
+            --workers "$WORKERS"
+
+      - name: Publish Parquet outputs to rolling GitHub Release (latest-data)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-data"
+          UPDATED=$(python -c "import json; m=json.load(open('output/manifest.json')); print(m['updated_at_utc'])")
+          LATEST_NAV=$(python -c "import json; m=json.load(open('output/manifest.json')); print(m['latest_nav_date'])")
+          NAV_ROWS=$(python -c "import json; m=json.load(open('output/manifest.json')); print(f\"{m['files']['nav']['rows']:,}\")")
+          META_ROWS=$(python -c "import json; m=json.load(open('output/manifest.json')); print(f\"{m['files']['metadata']['rows']:,}\")")
+          HOL_ROWS=$(python -c "import json; m=json.load(open('output/manifest.json')); print(f\"{m['files']['holidays']['rows']:,}\")")
+
+          NOTES=$(cat <<EOF
+          Automated star-schema Parquet export from Indian Mutual Fund Analytics ETL.
+
+          - **Updated (UTC):** ${UPDATED}
+          - **Latest NAV Date:** ${LATEST_NAV}
+          - **NAV Rows:** ${NAV_ROWS}
+          - **Mutual Funds:** ${META_ROWS}
+          - **Market Holidays:** ${HOL_ROWS}
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              output/Indian_MF_Analytics_NAV.parquet \
+              output/MutualFund_Metadata.parquet \
+              output/Indian_Sensex_Holiday.parquet \
+              output/manifest.json \
+              --clobber
+            gh release edit "$TAG" --title "Latest Mutual Fund Data" --notes "$NOTES"
+          else
+            gh release create "$TAG" \
+              output/Indian_MF_Analytics_NAV.parquet \
+              output/MutualFund_Metadata.parquet \
+              output/Indian_Sensex_Holiday.parquet \
+              output/manifest.json \
+              --title "Latest Mutual Fund Data" \
+              --notes "$NOTES"
+          fi
