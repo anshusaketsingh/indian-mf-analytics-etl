@@ -33,6 +33,8 @@ jobs:
   run-etl:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -49,6 +51,7 @@ jobs:
         run: pip install -r requirements-ci.txt
 
       - name: Restore incremental Parquet cache
+        id: restore-cache
         if: ${{ github.event.inputs.refresh_mode != 'Full Refresh' }}
         uses: actions/cache/restore@v4
         with:
@@ -56,6 +59,21 @@ jobs:
           key: mf-etl-cache-${{ github.run_id }}
           restore-keys: |
             mf-etl-cache-
+
+      - name: Seed cache from latest-data release if needed
+        if: ${{ github.event.inputs.refresh_mode != 'Full Refresh' }}
+        run: |
+          if [ ! -s data/nav_data_cache.parquet ]; then
+            echo "Actions cache miss: seeding from the latest-data GitHub Release."
+            mkdir -p data release-seed
+            curl -fsSL -o release-seed/Indian_MF_Analytics_NAV.parquet \
+              "https://github.com/${{ github.repository }}/releases/download/latest-data/Indian_MF_Analytics_NAV.parquet"
+            curl -fsSL -o release-seed/MutualFund_Metadata.parquet \
+              "https://github.com/${{ github.repository }}/releases/download/latest-data/MutualFund_Metadata.parquet"
+            python scripts/seed_cache_from_release.py --release-dir release-seed --data-dir data
+          else
+            echo "Using restored incremental Parquet cache."
+          fi
 
       - name: Run ETL pipeline (Parquet)
         env:
@@ -70,6 +88,10 @@ jobs:
             --format parquet \
             --refresh-mode "$REFRESH_MODE" \
             --workers "$WORKERS"
+          ls -lh output
+
+      - name: Assert outputs match live AMFI NAV date
+        run: python scripts/assert_fresh_outputs.py output
 
       - name: Save incremental Parquet cache
         uses: actions/cache/save@v4
@@ -80,39 +102,6 @@ jobs:
       - name: Publish Parquet outputs to rolling GitHub Release (latest-data)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="latest-data"
-          UPDATED=$(python -c "import json; m=json.load(open('output/manifest.json')); print(m['updated_at_utc'])")
-          LATEST_NAV=$(python -c "import json; m=json.load(open('output/manifest.json')); print(m['latest_nav_date'])")
-          NAV_ROWS=$(python -c "import json; m=json.load(open('output/manifest.json')); print(f\"{m['files']['nav']['rows']:,}\")")
-          META_ROWS=$(python -c "import json; m=json.load(open('output/manifest.json')); print(f\"{m['files']['metadata']['rows']:,}\")")
-          HOL_ROWS=$(python -c "import json; m=json.load(open('output/manifest.json')); print(f\"{m['files']['holidays']['rows']:,}\")")
-
-          NOTES=$(cat <<EOF
-          Automated star-schema Parquet export from Indian Mutual Fund Analytics ETL.
-
-          - **Updated (UTC):** ${UPDATED}
-          - **Latest NAV Date:** ${LATEST_NAV}
-          - **NAV Rows:** ${NAV_ROWS}
-          - **Mutual Funds:** ${META_ROWS}
-          - **Market Holidays:** ${HOL_ROWS}
-          EOF
-          )
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              output/Indian_MF_Analytics_NAV.parquet \
-              output/MutualFund_Metadata.parquet \
-              output/Indian_Sensex_Holiday.parquet \
-              output/manifest.json \
-              --clobber
-            gh release edit "$TAG" --title "Latest Mutual Fund Data" --notes "$NOTES"
-          else
-            gh release create "$TAG" \
-              output/Indian_MF_Analytics_NAV.parquet \
-              output/MutualFund_Metadata.parquet \
-              output/Indian_Sensex_Holiday.parquet \
-              output/manifest.json \
-              --title "Latest Mutual Fund Data" \
-              --notes "$NOTES"
-          fi
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python scripts/publish_release.py

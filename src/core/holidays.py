@@ -287,18 +287,20 @@ class IndianStockHolidayScraper:
         start_dt = datetime.strptime(start_date, "%Y-%m-%d")
         end_dt   = datetime.strptime(end_date,   "%Y-%m-%d")
 
-        # Clamp to XBOM minimum supported year
-        if start_dt.year < _XBOM_START_YEAR:
-            print(f"⚠ Clamping start to {_XBOM_START_YEAR} (XBOM calendar minimum).")
-            start_dt = datetime(_XBOM_START_YEAR, 1, 1)
-            start_date = start_dt.strftime("%Y-%m-%d")
-
         print(f"\n{'='*60}")
         print(f"Deriving holidays {start_date} → {end_date} from exchange_calendars")
         print(f"{'='*60}")
 
         try:
-            cal      = xcals.get_calendar(_XBOM_CALENDAR_ID)
+            cal = xcals.get_calendar(_XBOM_CALENDAR_ID)
+            first_session = cal.first_session
+            if start_dt.date() < first_session.date():
+                print(
+                    f"⚠ Clamping start to {first_session.date()} "
+                    f"(XBOM calendar first session)."
+                )
+                start_dt = datetime.combine(first_session.date(), datetime.min.time())
+                start_date = start_dt.strftime("%Y-%m-%d")
             sessions = cal.sessions_in_range(start_date, end_date)
             sessions_set = set(sessions.date)
 

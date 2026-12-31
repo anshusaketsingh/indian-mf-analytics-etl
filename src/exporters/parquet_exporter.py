@@ -71,7 +71,7 @@ class ParquetExporter(BaseExporter):
                 weekday_map = dict(zip(unique_dates, parsed_unique.day_name()))
 
                 nav_numeric = pd.to_numeric(nav_df["NAV"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
-                valid_nav = np.where((nav_numeric > 0) & (nav_numeric < 100_000), nav_numeric, np.nan)
+                valid_nav = np.where((nav_numeric > 0) & (nav_numeric < 10_000_000), nav_numeric, np.nan)
 
                 nav_table_pa = pa.table({
                     "Scheme_Code": pa.array(nav_df["Scheme_Code"].astype(str), type=pa.string()),

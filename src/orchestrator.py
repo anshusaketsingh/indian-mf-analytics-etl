@@ -40,7 +40,7 @@ class DataPipeline:
         holidays_df=None,
         refresh_mode="Partial Refresh",
         cache_freshness_hours=3,
-    ):
+    ) -> bool:
         print("======================================================================")
         print("INDIAN MUTUAL FUND ANALYTICS ETL PIPELINE")
         print("======================================================================")
@@ -58,7 +58,7 @@ class DataPipeline:
         )
         if metadata_df.empty:
             print("No metadata found.")
-            return
+            return False
         print(f"Metadata ready ({len(metadata_df):,} funds) in {time.time() - t_meta:.2f}s")
 
         scheme_codes = metadata_df["Scheme_Code"].tolist()
@@ -87,22 +87,26 @@ class DataPipeline:
         print("======================================================================")
         if nav_df.empty:
             print("Warning: No NAV data found for the specified period.")
-            return
+            return False
 
         # Standard filename so reporting apps (Tableau / Power BI) always pick up the latest file,
         # while the exporter rotates the prior run to `<name>_backup.<ext>`.
         base_name = STANDARD_OUTPUT_BASENAME
 
+        export_ok = True
         for fmt in set(f.lower().strip() for f in output_formats):
             if fmt in self.exporters:
-                self.exporters[fmt].export(metadata_df, nav_df, f"{base_name}.{fmt}", holidays_df)
+                if not self.exporters[fmt].export(metadata_df, nav_df, f"{base_name}.{fmt}", holidays_df):
+                    export_ok = False
             else:
                 print(f"Warning: Unknown format '{fmt}' requested.")
+                export_ok = False
 
         elapsed = time.time() - start_time
         print("\n======================================================================")
         print(f"PIPELINE COMPLETE in {elapsed:.1f}s")
         print("======================================================================")
+        return export_ok
 
     def _enrich_metadata(self, metadata_df: pd.DataFrame, nav_df: pd.DataFrame) -> pd.DataFrame:
         # Filter NAV data to only the schemes present in metadata_df to save memory

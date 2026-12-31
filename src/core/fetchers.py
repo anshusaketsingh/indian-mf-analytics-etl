@@ -240,6 +240,127 @@ class NavFetcher:
             cursor += timedelta(days=1)
         return False
 
+    @staticmethod
+    def _as_iso_date(value) -> Optional[str]:
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return None
+        if hasattr(value, "strftime"):
+            try:
+                return value.strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        text = str(value).strip()
+        if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+            return text[:10]
+        parsed = pd.to_datetime(text, errors="coerce", dayfirst=True)
+        if pd.isna(parsed):
+            return None
+        return parsed.strftime("%Y-%m-%d")
+
+    def _normalize_nav_cache_dates(self) -> None:
+        df = self.cache.nav_cache_df
+        if df is None or df.empty or "NAV_Date" not in df.columns:
+            return
+        if str(df["NAV_Date"].dtype) == "string" or df["NAV_Date"].dtype == object:
+            sample = df["NAV_Date"].dropna().head(1)
+            if sample.empty or (isinstance(sample.iloc[0], str) and len(sample.iloc[0]) >= 10 and sample.iloc[0][4] == "-"):
+                return
+        df = df.copy()
+        df["NAV_Date"] = df["NAV_Date"].map(self._as_iso_date)
+        df["Scheme_Code"] = df["Scheme_Code"].astype(str)
+        self.cache.nav_cache_df = df
+
+    def _amfi_snapshot_df(
+        self,
+        amfi_schemes: Dict[str, dict],
+        scheme_code_set: set,
+        start_str: str,
+        end_str: str,
+    ) -> pd.DataFrame:
+        rows = []
+        for code, info in (amfi_schemes or {}).items():
+            if code not in scheme_code_set:
+                continue
+            nav_date = self._as_iso_date(info.get("date"))
+            nav_val = info.get("nav")
+            if not nav_date or nav_val is None:
+                continue
+            if start_str <= nav_date <= end_str:
+                rows.append((code, nav_date, nav_val))
+        if not rows:
+            return pd.DataFrame(columns=["Scheme_Code", "NAV_Date", "NAV"])
+        return pd.DataFrame(rows, columns=["Scheme_Code", "NAV_Date", "NAV"])
+
+    def _download_amfi_bulk_range(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        scheme_code_set: set,
+        progress_callback=None,
+    ) -> tuple[List[pd.DataFrame], bool]:
+        if start_dt > end_dt:
+            return [], True
+        chunks = self._build_date_chunks(start_dt, end_dt, chunk_days=21)
+        print(
+            f"AMFI bulk history: downloading {start_dt.strftime('%Y-%m-%d')} to "
+            f"{end_dt.strftime('%Y-%m-%d')} in {len(chunks)} chunk(s)..."
+        )
+        frames: List[pd.DataFrame] = []
+        failed = 0
+        bulk_workers = min(6, max(1, len(chunks)))
+        with tqdm(total=len(chunks), desc="NAV Bulk Chunks", unit="chunk") as pbar:
+            with ThreadPoolExecutor(max_workers=bulk_workers) as executor:
+                futures = {
+                    executor.submit(self.api.get_amfi_bulk_nav_history, c_start, c_end): (c_start, c_end)
+                    for c_start, c_end in chunks
+                }
+                completed = 0
+                for future in as_completed(futures):
+                    chunk_range = futures[future]
+                    try:
+                        chunk_df = future.result()
+                        if chunk_df is not None and not chunk_df.empty:
+                            chunk_df = chunk_df[chunk_df["Scheme_Code"].isin(scheme_code_set)]
+                            if not chunk_df.empty:
+                                frames.append(chunk_df)
+                        else:
+                            failed += 1
+                            print(f"Warning: AMFI bulk chunk {chunk_range} returned no rows")
+                    except Exception as e:
+                        failed += 1
+                        print(f"Warning: AMFI bulk chunk {chunk_range} failed: {e}")
+                    pbar.update(1)
+                    completed += 1
+                    if progress_callback:
+                        progress_callback(completed, len(chunks), "Fetching NAV")
+        succeeded = bool(frames) and failed == 0
+        if frames and failed:
+            print(f"Warning: AMFI bulk history partially succeeded ({failed} chunk(s) failed).")
+            succeeded = True
+        return frames, succeeded
+
+    def _stale_scheme_codes(
+        self,
+        scheme_codes: List[str],
+        amfi_schemes: Dict[str, dict],
+        scheme_code_set: set,
+    ) -> List[str]:
+        if self.cache.nav_cache_df.empty:
+            return list(scheme_codes)
+        cached_max = (
+            self.cache.nav_cache_df.loc[self.cache.nav_cache_df["Scheme_Code"].isin(scheme_code_set)]
+            .groupby("Scheme_Code")["NAV_Date"]
+            .max()
+            .to_dict()
+        )
+        stale = []
+        for code in scheme_codes:
+            amfi_dt = self._as_iso_date((amfi_schemes or {}).get(code, {}).get("date"))
+            cached_dt = self._as_iso_date(cached_max.get(code))
+            if amfi_dt and (cached_dt is None or amfi_dt > cached_dt):
+                stale.append(code)
+        return stale
+
     def _fetch_schemes_via_mfapi(self, codes_to_fetch: List[str], progress_callback=None) -> pd.DataFrame:
         """Fetch full NAV history for a list of scheme codes in parallel via mfapi.in (reusing prefetched data)."""
         all_codes: List[str] = []
@@ -303,122 +424,107 @@ class NavFetcher:
 
         is_full_refresh = (refresh_mode == "Full Refresh")
         new_frames: List[pd.DataFrame] = []
+        self._normalize_nav_cache_dates()
 
-        # ------------------------------------------------------------------
-        # FAST PATH: Partial Refresh using AMFI NAVAll.txt + Bulk History
-        # ------------------------------------------------------------------
-        if not is_full_refresh and not self.cache.nav_cache_df.empty:
-            amfi_schemes, latest_amfi_date = self.api.get_amfi_nav_all()
-            max_cached_date = self.cache.nav_cache_df["NAV_Date"].max()
-            effective_end = min(end_str, latest_amfi_date) if latest_amfi_date else end_str
-            bulk_succeeded = False
+        amfi_schemes, latest_amfi_date = self.api.get_amfi_nav_all()
+        if not amfi_schemes:
+            raise RuntimeError("AMFI NAVAll.txt returned no schemes; refusing to publish stale NAV data.")
+        latest_amfi_date = self._as_iso_date(latest_amfi_date)
+        effective_end = min(end_str, latest_amfi_date) if latest_amfi_date else end_str
 
-            if max_cached_date and max_cached_date < effective_end:
-                gap_start_dt = datetime.strptime(max_cached_date, "%Y-%m-%d") + timedelta(days=1)
-                gap_end_dt = datetime.strptime(effective_end, "%Y-%m-%d")
-                gap_days = (gap_end_dt - gap_start_dt).days
+        cache_empty = self.cache.nav_cache_df is None or self.cache.nav_cache_df.empty
+        bootstrap_from_amfi = is_full_refresh or cache_empty
 
-                if not self._has_intermediate_weekdays(gap_start_dt, gap_end_dt) and amfi_schemes:
-                    # Daily / weekend catch-up: NAVAll.txt already has ALL latest NAVs!
-                    print(f"Daily fast-path: appending latest NAVs ({effective_end}) directly from AMFI NAVAll.txt...")
-                    snap_rows = [
-                        (code, info["date"], info["nav"])
-                        for code, info in amfi_schemes.items()
-                        if code in scheme_code_set
-                        and info.get("date")
-                        and info["date"] > max_cached_date
-                        and info["date"] <= end_str
-                        and info.get("nav") is not None
-                    ]
-                    if snap_rows:
-                        new_frames.append(pd.DataFrame(snap_rows, columns=["Scheme_Code", "NAV_Date", "NAV"]))
-                        bulk_succeeded = True
-                        if progress_callback:
-                            progress_callback(1, 1, "Fetching NAV")
-                elif gap_days <= 365:
-                    # Multi-day/multi-month catch-up via AMFI Bulk Historical Report
-                    chunks = self._build_date_chunks(gap_start_dt, gap_end_dt, chunk_days=21)
-                    print(
-                        f"Bulk fast-path: downloading {gap_start_dt.strftime('%Y-%m-%d')} to "
-                        f"{effective_end} in {len(chunks)} parallel AMFI bulk chunk(s)..."
-                    )
-                    bulk_workers = min(6, len(chunks))
-                    with tqdm(total=len(chunks), desc="NAV Bulk Chunks", unit="chunk") as pbar:
-                        with ThreadPoolExecutor(max_workers=bulk_workers) as executor:
-                            futures = {
-                                executor.submit(self.api.get_amfi_bulk_nav_history, c_start, c_end): (c_start, c_end)
-                                for c_start, c_end in chunks
-                            }
-                            completed = 0
-                            for future in as_completed(futures):
-                                try:
-                                    chunk_df = future.result()
-                                    if chunk_df is not None and not chunk_df.empty:
-                                        chunk_df = chunk_df[chunk_df["Scheme_Code"].isin(scheme_code_set)]
-                                        if not chunk_df.empty:
-                                            new_frames.append(chunk_df)
-                                            bulk_succeeded = True
-                                except Exception as e:
-                                    print(f"Warning: AMFI bulk chunk {futures[future]} failed: {e}")
-                                pbar.update(1)
-                                completed += 1
-                                if progress_callback:
-                                    progress_callback(completed, len(chunks), "Fetching NAV")
-
-                    # Also merge today's NAVAll.txt snapshot in case bulk report lags by a few hours
-                    if amfi_schemes:
-                        snap_rows = [
-                            (code, info["date"], info["nav"])
-                            for code, info in amfi_schemes.items()
-                            if code in scheme_code_set
-                            and info.get("date")
-                            and info["date"] > max_cached_date
-                            and info["date"] <= end_str
-                            and info.get("nav") is not None
-                        ]
-                        if snap_rows:
-                            new_frames.append(pd.DataFrame(snap_rows, columns=["Scheme_Code", "NAV_Date", "NAV"]))
-                            bulk_succeeded = True
-            else:
-                print(f"NAV cache is already up to date (latest cached: {max_cached_date}, AMFI latest: {latest_amfi_date}).")
-                bulk_succeeded = True
-
-            # Fetch full history ONLY for newly discovered schemes (already prefetched by MetadataFetcher!)
-            # or if older history before oldest_synced_date was requested, or if bulk failed.
-            oldest_synced = getattr(self.cache, "oldest_synced_date", "9999-12-31")
-            need_older_history = start_str < oldest_synced
-
-            mfapi_codes: List[str] = []
-            if newly_discovered_codes:
-                mfapi_codes.extend(c for c in newly_discovered_codes if c in scheme_code_set)
-
-            if not bulk_succeeded and max_cached_date and max_cached_date < effective_end:
-                # Fallback: only fetch active schemes whose AMFI date is newer than cached max
-                cached_max = (
-                    self.cache.nav_cache_df.loc[self.cache.nav_cache_df["Scheme_Code"].isin(scheme_code_set)]
-                    .groupby("Scheme_Code")["NAV_Date"]
-                    .max()
-                    .to_dict()
-                )
-                for code in scheme_codes:
-                    amfi_dt = amfi_schemes.get(code, {}).get("date") if amfi_schemes else None
-                    if amfi_dt and (code not in cached_max or amfi_dt > cached_max[code]):
-                        mfapi_codes.append(code)
-
-            if need_older_history:
-                print(f"Requested start_date ({start_str}) predates oldest_synced_date ({oldest_synced}); backfilling via mfapi.in...")
-                mfapi_codes.extend(scheme_codes)
-
-            mfapi_codes = list(dict.fromkeys(mfapi_codes))  # Deduplicate preserving order
-            if mfapi_codes:
-                mfapi_df = self._fetch_schemes_via_mfapi(mfapi_codes, progress_callback=progress_callback)
-                if not mfapi_df.empty:
-                    new_frames.append(mfapi_df)
+        if bootstrap_from_amfi:
+            print("Bootstrapping NAV history from AMFI bulk reports instead of mfapi.in...")
+            bulk_frames, bulk_succeeded = self._download_amfi_bulk_range(
+                datetime.strptime(start_str, "%Y-%m-%d"),
+                datetime.strptime(effective_end, "%Y-%m-%d"),
+                scheme_code_set,
+                progress_callback=progress_callback,
+            )
+            new_frames.extend(bulk_frames)
         else:
-            # Full Refresh or empty cache: fetch all schemes via parallel pooled mfapi.in
-            mfapi_df = self._fetch_schemes_via_mfapi(scheme_codes, progress_callback=progress_callback)
+            max_cached_date = self._as_iso_date(self.cache.nav_cache_df["NAV_Date"].max())
+            stale_codes = self._stale_scheme_codes(scheme_codes, amfi_schemes, scheme_code_set)
+            bulk_succeeded = True
+            if stale_codes or (max_cached_date and latest_amfi_date and max_cached_date < effective_end):
+                gap_start = max_cached_date or start_str
+                gap_start_dt = datetime.strptime(gap_start, "%Y-%m-%d") + timedelta(days=1)
+                gap_end_dt = datetime.strptime(effective_end, "%Y-%m-%d")
+                if gap_start_dt <= gap_end_dt:
+                    if not self._has_intermediate_weekdays(gap_start_dt, gap_end_dt):
+                        print(f"Daily fast-path: appending latest AMFI NAVs through {effective_end}...")
+                    else:
+                        bulk_frames, bulk_succeeded = self._download_amfi_bulk_range(
+                            gap_start_dt,
+                            gap_end_dt,
+                            scheme_code_set,
+                            progress_callback=progress_callback,
+                        )
+                        new_frames.extend(bulk_frames)
+                else:
+                    print(
+                        f"NAV cache has latest stored date {max_cached_date}, "
+                        f"but {len(stale_codes)} scheme(s) still lag AMFI."
+                    )
+            else:
+                print(
+                    f"NAV cache is already up to date "
+                    f"(latest cached: {max_cached_date}, AMFI latest: {latest_amfi_date})."
+                )
+
+        snapshot_df = self._amfi_snapshot_df(amfi_schemes, scheme_code_set, start_str, end_str)
+        if not snapshot_df.empty:
+            print(f"Overlaying {len(snapshot_df):,} latest AMFI NAVAll.txt rows...")
+            new_frames.append(snapshot_df)
+
+        oldest_synced = getattr(self.cache, "oldest_synced_date", "9999-12-31")
+        need_older_history = start_str < oldest_synced
+        mfapi_codes: List[str] = []
+        if newly_discovered_codes:
+            mfapi_codes.extend(c for c in newly_discovered_codes if c in scheme_code_set)
+
+        if bootstrap_from_amfi:
+            covered = set()
+            for frame in new_frames:
+                if frame is not None and not frame.empty:
+                    covered.update(frame["Scheme_Code"].astype(str).unique())
+            missing_history = [code for code in scheme_codes if code not in covered]
+            if missing_history:
+                print(f"{len(missing_history)} scheme(s) missing from AMFI bulk history; backfilling via mfapi.in...")
+                mfapi_codes.extend(missing_history)
+            if not bulk_succeeded and not covered:
+                print("AMFI bulk bootstrap failed; falling back to mfapi.in for full history.")
+                mfapi_codes.extend(scheme_codes)
+        else:
+            # Merge snapshot/bulk first so the stale check sees AMFI overlays.
+            preview_cache = self.cache.nav_cache_df
+            if new_frames:
+                preview_cache = pd.concat([preview_cache, *new_frames], ignore_index=True)
+                preview_cache["Scheme_Code"] = preview_cache["Scheme_Code"].astype(str)
+                preview_cache["NAV_Date"] = preview_cache["NAV_Date"].map(self._as_iso_date)
+                preview_cache.drop_duplicates(subset=["Scheme_Code", "NAV_Date"], keep="last", inplace=True)
+            original_cache = self.cache.nav_cache_df
+            self.cache.nav_cache_df = preview_cache
+            still_stale = self._stale_scheme_codes(scheme_codes, amfi_schemes, scheme_code_set)
+            self.cache.nav_cache_df = original_cache
+            if still_stale:
+                print(f"{len(still_stale)} scheme(s) still lag AMFI after bulk/snapshot; falling back to mfapi.in...")
+                mfapi_codes.extend(still_stale)
+
+        if need_older_history:
+            print(f"Requested start_date ({start_str}) predates oldest_synced_date ({oldest_synced}); backfilling via mfapi.in...")
+            mfapi_codes.extend(scheme_codes)
+
+        mfapi_codes = list(dict.fromkeys(mfapi_codes))
+        if mfapi_codes:
+            mfapi_df = self._fetch_schemes_via_mfapi(mfapi_codes, progress_callback=progress_callback)
             if not mfapi_df.empty:
                 new_frames.append(mfapi_df)
+            # Re-apply AMFI snapshot so mfapi lag cannot overwrite the latest published NAVs.
+            if not snapshot_df.empty:
+                new_frames.append(snapshot_df)
 
         # ------------------------------------------------------------------
         # Merge new records into cache (single dedup, save only if dirty)
@@ -426,6 +532,7 @@ class NavFetcher:
         if new_frames:
             combined_new = pd.concat(new_frames, ignore_index=True)
             combined_new["Scheme_Code"] = combined_new["Scheme_Code"].astype(str)
+            combined_new["NAV_Date"] = combined_new["NAV_Date"].map(self._as_iso_date)
             combined_new["NAV"] = pd.to_numeric(combined_new["NAV"], errors="coerce")
             combined_new = combined_new.dropna(subset=["NAV_Date", "NAV"])
 

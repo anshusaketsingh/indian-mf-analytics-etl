@@ -97,6 +97,9 @@ def main():
     e_date = args.end_date if args.end_date else f"{datetime.now().year}-12-31"
 
     df = scraper.get_holidays_dataframe(start_date=s_date, end_date=e_date)
+    if df.empty:
+        print("ETL failed: stock market holiday calendar is empty.")
+        sys.exit(1)
 
     if not df.empty:
         if "csv" in args.format:
@@ -106,13 +109,24 @@ def main():
             commit_with_backup(tmp, target)
 
     pipeline = DataPipeline(max_workers=args.workers, output_dir=str(output_dir))
-    pipeline.run(
+    ok = pipeline.run(
         start_date=args.start_date,
         end_date=args.end_date,
         output_formats=args.format,
         holidays_df=df,
         refresh_mode=args.refresh_mode,
     )
+    required = [
+        output_dir / "manifest.json",
+        output_dir / "Indian_MF_Analytics_NAV.parquet",
+        output_dir / "MutualFund_Metadata.parquet",
+        output_dir / "Indian_Sensex_Holiday.parquet",
+    ]
+    missing = [str(path.name) for path in required if not path.exists() or path.stat().st_size == 0]
+    if not ok or missing:
+        if missing:
+            print(f"ETL failed: missing output file(s): {', '.join(missing)}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

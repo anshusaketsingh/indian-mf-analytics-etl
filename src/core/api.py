@@ -28,7 +28,10 @@ def _patched_request(self, method, url, **kwargs):
 requests.Session.request = _patched_request
 
 
-_AMFI_NAV_ALL_URL = "https://www.amfiindia.com/spages/NAVAll.txt"
+_AMFI_NAV_ALL_URLS = (
+    "https://www.amfiindia.com/spages/NAVAll.txt",
+    "https://portal.amfiindia.com/spages/NAVAll.txt",
+)
 _AMFI_BULK_HISTORY_URL = "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx"
 _MFAPI_BASE_URL = "https://api.mfapi.in/mf/"
 
@@ -98,7 +101,20 @@ class MftoolWrapper:
             if self._amfi_nav_all_cache is not None and not force_refresh:
                 return self._amfi_nav_all_cache
 
-        resp = self._get_with_retry(_AMFI_NAV_ALL_URL, timeout=30.0)
+        resp = None
+        last_exc = None
+        for url in _AMFI_NAV_ALL_URLS:
+            try:
+                candidate = self._get_with_retry(url, timeout=30.0)
+                if candidate.text and "Scheme Code" in candidate.text:
+                    resp = candidate
+                    break
+                last_exc = RuntimeError(f"AMFI NAVAll response from {url} was empty or unexpected")
+            except Exception as exc:
+                last_exc = exc
+                print(f"Warning: AMFI NAVAll fetch failed from {url}: {exc}")
+        if resp is None:
+            raise RuntimeError(f"Unable to download AMFI NAVAll.txt: {last_exc}")
         lines = resp.text.splitlines()
 
         schemes: Dict[str, dict] = {}
