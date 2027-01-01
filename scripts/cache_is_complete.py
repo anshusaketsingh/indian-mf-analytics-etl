@@ -10,6 +10,11 @@ from pathlib import Path
 
 import pandas as pd
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(ROOT))
+
+from src.core.utils import market_nav_date  # noqa: E402
+
 
 def _history_ok(nav_path: Path) -> bool:
     if not nav_path.exists() or nav_path.stat().st_size == 0:
@@ -19,12 +24,19 @@ def _history_ok(nav_path: Path) -> bool:
     if nav.empty:
         print("NAV file is empty.")
         return False
-    latest = str(nav["NAV_Date"].astype(str).max())
-    recent_codes = set(nav.loc[nav["NAV_Date"].astype(str) >= latest, "Scheme_Code"].astype(str))
-    counts = nav["Scheme_Code"].astype(str).value_counts()
+    nav = nav.copy()
+    nav["Scheme_Code"] = nav["Scheme_Code"].astype(str)
+    nav["NAV_Date"] = nav["NAV_Date"].astype(str)
+    latest_by_scheme = nav.groupby("Scheme_Code")["NAV_Date"].max()
+    market = market_nav_date(latest_by_scheme)
+    recent_codes = set(latest_by_scheme[latest_by_scheme >= market].index) if market else set()
+    counts = nav["Scheme_Code"].value_counts()
     recent_counts = pd.Series([int(counts.get(code, 0)) for code in recent_codes], dtype="int64")
     median_rows = float(recent_counts.median()) if not recent_counts.empty else 0.0
-    print(f"{nav_path}: latest {latest}, current schemes {len(recent_codes):,}, median rows {median_rows:.0f}")
+    print(
+        f"{nav_path}: market {market}, latest {nav['NAV_Date'].max()}, "
+        f"current schemes {len(recent_codes):,}, median rows {median_rows:.0f}"
+    )
     return median_rows >= 800
 
 

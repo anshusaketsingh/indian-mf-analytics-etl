@@ -11,6 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from .base import BaseExporter, get_temp_path, commit_with_backup
+from ..core.utils import market_nav_date
 
 METADATA_PARQUET_FILENAME = "MutualFund_Metadata.parquet"
 HOLIDAY_PARQUET_FILENAME = "Indian_Sensex_Holiday.parquet"
@@ -112,8 +113,12 @@ class ParquetExporter(BaseExporter):
             temp_paths.append(manifest_temp)
             latest_nav_date = None
             if not nav_df.empty and "NAV_Date" in nav_df.columns:
-                max_dt = nav_df["NAV_Date"].dropna().max()
-                latest_nav_date = str(max_dt) if pd.notna(max_dt) else None
+                scheme_dates = (
+                    nav_df.dropna(subset=["NAV_Date"])
+                    .groupby("Scheme_Code")["NAV_Date"]
+                    .max()
+                )
+                latest_nav_date = market_nav_date(scheme_dates.astype(str))
             manifest = {
                 "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "latest_nav_date": latest_nav_date,

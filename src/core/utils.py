@@ -3,11 +3,36 @@ Creator: @Saket
 Email: anshusaketsingh@gmail.com
 """
 
+from collections import Counter
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import pandas as pd
 
+INDIA_TZ = ZoneInfo("Asia/Kolkata")
+
+
+def india_now() -> datetime:
+    """Naive India-local clock. AMFI NAV dates follow the India calendar, not UTC."""
+    return datetime.now(INDIA_TZ).replace(tzinfo=None)
+
+
+def market_nav_date(dates, min_share: float = 0.15, min_schemes: int = 100):
+    """Latest NAV date shared by a broad set of schemes.
+
+    Liquid and overnight funds often publish weekend NAVs ahead of the equity
+    market date. Using the maximum AMFI date would treat those few schemes as
+    the market close and reject an otherwise current equity snapshot.
+    """
+    counts = Counter(str(value)[:10] for value in dates if value not in (None, ""))
+    if not counts:
+        return None
+    floor = max(min_schemes, int(max(counts.values()) * min_share))
+    qualified = [date for date, count in counts.items() if count >= floor]
+    return max(qualified) if qualified else max(counts)
+
+
 def get_default_date_range():
-    today = datetime.now()
+    today = india_now()
     start_date = datetime(today.year, 1, 1)
     end_date = datetime.combine(today, datetime.min.time())
     return start_date, end_date
@@ -33,7 +58,7 @@ def validate_date_range(start_date, end_date):
     if start_date > end_date:
         start_date, end_date = end_date, start_date
     
-    today = datetime.now()
+    today = india_now()
     if end_date.date() > today.date():
         end_date = datetime.combine(today, datetime.min.time())
     return start_date, end_date

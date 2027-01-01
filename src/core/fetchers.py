@@ -11,6 +11,8 @@ from tqdm import tqdm
 
 from .utils import (
     get_default_date_range,
+    india_now,
+    market_nav_date,
     parse_date_input,
     validate_date_range,
     normalize_filter,
@@ -383,7 +385,10 @@ class NavFetcher:
         """Return currently priced schemes whose cached NAV history is too thin."""
         if self.cache.nav_cache_df is None or self.cache.nav_cache_df.empty:
             return [str(code) for code in scheme_codes]
-        latest = self._as_iso_date(latest_amfi_date)
+        latest = market_nav_date(
+            self._as_iso_date((amfi_schemes or {}).get(str(code), {}).get("date"))
+            for code in scheme_codes
+        ) or self._as_iso_date(latest_amfi_date)
         if not latest:
             return []
         recent_codes = []
@@ -483,7 +488,7 @@ class NavFetcher:
             start_date, end_date = get_default_date_range()
         else:
             start_date = parse_date_input(start_date) if start_date else get_default_date_range()[0]
-            end_date = parse_date_input(end_date) if end_date else datetime.now()
+            end_date = parse_date_input(end_date) if end_date else india_now()
 
         start_date, end_date = validate_date_range(start_date, end_date)
         start_str = start_date.strftime("%Y-%m-%d")
@@ -500,6 +505,19 @@ class NavFetcher:
         if not amfi_schemes:
             raise RuntimeError("AMFI NAVAll.txt returned no schemes; refusing to publish stale NAV data.")
         latest_amfi_date = self._as_iso_date(latest_amfi_date)
+        # Liquid and overnight funds can already carry NAVs dated a few days ahead
+        # of the India calendar day. Keep those published AMFI dates in range.
+        if latest_amfi_date and latest_amfi_date > end_str:
+            ahead_days = (
+                datetime.strptime(latest_amfi_date, "%Y-%m-%d")
+                - datetime.strptime(end_str, "%Y-%m-%d")
+            ).days
+            if 0 < ahead_days <= 7:
+                print(
+                    f"Extending NAV end date from {end_str} to AMFI latest {latest_amfi_date} "
+                    "so ahead-of-calendar liquid NAVs are kept."
+                )
+                end_str = latest_amfi_date
         effective_end = min(end_str, latest_amfi_date) if latest_amfi_date else end_str
 
         cache_empty = self.cache.nav_cache_df is None or self.cache.nav_cache_df.empty

@@ -301,10 +301,18 @@ class IndianStockHolidayScraper:
                 )
                 start_dt = datetime.combine(first_session.date(), datetime.min.time())
                 start_date = start_dt.strftime("%Y-%m-%d")
-            sessions = cal.sessions_in_range(start_date, end_date)
+            last_session = cal.last_session
+            calendar_end = end_date
+            if end_dt.date() > last_session.date():
+                print(
+                    f"⚠ Clamping calendar end to {last_session.date()} "
+                    f"(XBOM calendar last session)."
+                )
+                calendar_end = last_session.strftime("%Y-%m-%d")
+            sessions = cal.sessions_in_range(start_date, calendar_end)
             sessions_set = set(sessions.date)
 
-            all_weekdays = pd.bdate_range(start_date, end_date)
+            all_weekdays = pd.bdate_range(start_date, calendar_end)
             holidays: List[Dict] = []
 
             for ts in all_weekdays:
@@ -315,6 +323,31 @@ class IndianStockHolidayScraper:
                         "Holiday_Name": self._resolve_name(dt),
                         "Holiday_DayOfWeek":     dt.strftime("%A"),
                         "Holiday_Source":  "exchange_calendars/XBOM",
+                        "Holiday_Year":    dt.year,
+                    })
+
+            # If the installed calendar stops before the requested end date,
+            # keep going with the NSE holiday names already cached for that year.
+            if end_dt.date() > last_session.date():
+                known = set()
+                for raw in list(self._names) + [
+                    f"{year}-{month:02d}-{day:02d}"
+                    for year in range(last_session.year, end_dt.year + 1)
+                    for month, day in FIXED_HOLIDAY_NAMES
+                ]:
+                    try:
+                        day = datetime.strptime(str(raw)[:10], "%Y-%m-%d")
+                    except ValueError:
+                        continue
+                    if last_session.date() < day.date() <= end_dt.date() and day.weekday() < 5:
+                        known.add(day.date())
+                for day in sorted(known):
+                    dt = datetime.combine(day, datetime.min.time())
+                    holidays.append({
+                        "Sensex_Holiday_Date":    dt.strftime("%Y-%m-%d"),
+                        "Holiday_Name": self._resolve_name(dt),
+                        "Holiday_DayOfWeek":     dt.strftime("%A"),
+                        "Holiday_Source":  "nse-holiday-names",
                         "Holiday_Year":    dt.year,
                     })
 

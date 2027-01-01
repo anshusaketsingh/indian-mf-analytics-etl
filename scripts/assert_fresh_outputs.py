@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT))
 
 from src.core.api import MftoolWrapper  # noqa: E402
+from src.core.utils import market_nav_date  # noqa: E402
 
 
 def main() -> None:
@@ -28,24 +29,29 @@ def main() -> None:
         columns=["Scheme_Code", "Current_NAV_Date", "Scheme_Start_Date", "Investment_Plan", "Plan_Type"],
     )
     nav_path = output_dir / "Indian_MF_Analytics_NAV.parquet"
-    output_latest = str(meta["Current_NAV_Date"].dropna().astype(str).max())
+    output_dates = meta["Current_NAV_Date"].dropna().astype(str)
+    output_latest = str(output_dates.max()) if not output_dates.empty else ""
+    output_market = market_nav_date(output_dates)
     manifest_latest = str(manifest.get("latest_nav_date") or "")
 
-    _, amfi_latest = MftoolWrapper().get_amfi_nav_all()
+    amfi_schemes, amfi_latest = MftoolWrapper().get_amfi_nav_all()
+    amfi_market = market_nav_date(info.get("date") for info in amfi_schemes.values())
     print(f"AMFI latest NAV date: {amfi_latest}")
+    print(f"AMFI market NAV date: {amfi_market}")
     print(f"Output metadata latest NAV date: {output_latest}")
+    print(f"Output metadata market NAV date: {output_market}")
     print(f"Manifest latest NAV date: {manifest_latest}")
 
-    if not amfi_latest:
-        raise SystemExit("Could not determine AMFI latest NAV date.")
-    if output_latest < amfi_latest:
+    if not amfi_market:
+        raise SystemExit("Could not determine AMFI market NAV date.")
+    if not output_market or output_market < amfi_market:
         raise SystemExit(
-            f"ETL output is stale: metadata latest NAV {output_latest} is behind AMFI {amfi_latest}."
+            f"ETL output is stale: metadata market NAV {output_market} is behind AMFI {amfi_market}."
         )
 
-    recent = meta[meta["Current_NAV_Date"].astype(str) >= amfi_latest].copy()
+    recent = meta[meta["Current_NAV_Date"].astype(str) >= amfi_market].copy()
     if recent.empty:
-        raise SystemExit("ETL output has no schemes on the latest AMFI NAV date.")
+        raise SystemExit("ETL output has no schemes on the latest AMFI market NAV date.")
     start_ok = recent["Scheme_Start_Date"].notna() & ~recent["Scheme_Start_Date"].astype(str).str.strip().isin(
         ["", "None", "nan", "NaT"]
     )
