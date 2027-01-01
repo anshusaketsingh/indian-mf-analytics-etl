@@ -66,7 +66,7 @@ class MftoolWrapper:
     # ------------------------------------------------------------------
     # Low-level HTTP helper with exponential backoff on errors only
     # ------------------------------------------------------------------
-    def _get_with_retry(self, url: str, timeout: float = 20.0, max_retries: int = 3) -> requests.Response:
+    def _get_with_retry(self, url: str, timeout: float = 20.0, max_retries: int = 6) -> requests.Response:
         last_exc = None
         for attempt in range(max_retries):
             if self.api_delay > 0:
@@ -80,7 +80,16 @@ class MftoolWrapper:
             except Exception as e:
                 last_exc = e
                 if attempt < max_retries - 1:
-                    time.sleep(0.5 * (2 ** attempt))
+                    retry_after = None
+                    response = getattr(e, "response", None)
+                    if response is not None:
+                        retry_after = response.headers.get("Retry-After")
+                    if retry_after and str(retry_after).isdigit():
+                        time.sleep(min(30.0, float(retry_after)))
+                    elif response is not None and response.status_code == 429:
+                        time.sleep(min(30.0, 2.0 * (2 ** attempt)))
+                    else:
+                        time.sleep(0.5 * (2 ** attempt))
         raise last_exc
 
     # ------------------------------------------------------------------

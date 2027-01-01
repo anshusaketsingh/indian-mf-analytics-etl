@@ -22,6 +22,29 @@ from .utils import (
 )
 
 
+_PLAN_HINTS = ("direct", "regular", "growth", "idcw", "dividend", "bonus", "etf")
+
+
+def _scheme_name_score(name: str) -> int:
+    text = (name or "").lower()
+    return sum(1 for hint in _PLAN_HINTS if hint in text)
+
+
+def _prefer_scheme_name(*names: str) -> str:
+    """Keep the scheme name that still includes Direct/Regular/Growth/IDCW detail."""
+    best = ""
+    best_score = -1
+    for name in names:
+        text = (name or "").strip()
+        if not text:
+            continue
+        score = _scheme_name_score(text)
+        if score > best_score or (score == best_score and len(text) > len(best)):
+            best = text
+            best_score = score
+    return best
+
+
 def _format_fund_house(fund_house: str, fallback_name: str = "") -> str:
     """Properly format the fund house name while preserving acronyms (e.g. HDFC, SBI)."""
     if not fund_house or fund_house.strip() == "":
@@ -133,6 +156,7 @@ class MetadataFetcher:
             scheme_type = scheme_data.get("scheme_type") or (
                 amfi_info.get("scheme_type", "Unknown") if amfi_info else "Unknown"
             )
+            name = _prefer_scheme_name(scheme_data.get("scheme_name"), name)
 
             fund_info = {
                 "Scheme_Code":            code,
@@ -181,7 +205,23 @@ class MetadataFetcher:
         for code, info in filtered.items():
             hit = self.cache.get_cached_metadata(code)
             if hit and hit.get("processed_metadata"):
-                result = hit["processed_metadata"]
+                result = dict(hit["processed_metadata"])
+                raw_name = (info.get("raw_name") or "").strip()
+                cached_raw = str(result.get("Raw_Scheme_Name") or "").strip()
+                chosen_name = _prefer_scheme_name(cached_raw, raw_name)
+                # AMFI's 8-column file often leaves Plan/Option blank. Keep the richer
+                # cached/mfapi name so Direct/Growth filters do not collapse to Others.
+                if chosen_name and chosen_name != cached_raw:
+                    result["Raw_Scheme_Name"] = chosen_name
+                    result["Mutual_Fund_Name"] = extract_clean_fund_name(chosen_name)
+                    result["Plan_Type"] = extract_plan_type(chosen_name)
+                    result["Investment_Plan"] = extract_investment_plan(chosen_name)
+                    self.cache.update_metadata_cache(
+                        code,
+                        hit.get("raw_details") or {},
+                        hit.get("raw_quote") or {},
+                        result,
+                    )
                 if not (cats_lower and not any(c in result.get("Asset_Class", "").lower() for c in cats_lower)):
                     fund_data.append(result)
             else:
@@ -339,6 +379,36 @@ class NavFetcher:
             succeeded = True
         return frames, succeeded
 
+    def _sparse_history_codes(self, scheme_codes, amfi_schemes, latest_amfi_date) -> List[str]:
+        """Return currently priced schemes whose cached NAV history is too thin."""
+        if self.cache.nav_cache_df is None or self.cache.nav_cache_df.empty:
+            return [str(code) for code in scheme_codes]
+        latest = self._as_iso_date(latest_amfi_date)
+        if not latest:
+            return []
+        recent_codes = []
+        for code in scheme_codes:
+            amfi_dt = self._as_iso_date((amfi_schemes or {}).get(code, {}).get("date"))
+            if amfi_dt and amfi_dt >= latest:
+                recent_codes.append(str(code))
+        if len(recent_codes) < 100:
+            return []
+        subset = self.cache.nav_cache_df.loc[
+            self.cache.nav_cache_df["Scheme_Code"].astype(str).isin(set(recent_codes)),
+            ["Scheme_Code"],
+        ].copy()
+        subset["Scheme_Code"] = subset["Scheme_Code"].astype(str)
+        counts = subset.groupby("Scheme_Code").size()
+        sparse = [code for code in recent_codes if int(counts.get(code, 0)) < 250]
+        median_rows = float(counts.reindex(recent_codes).fillna(0).median()) if recent_codes else 0.0
+        print(
+            f"NAV history coverage: median {median_rows:.0f} rows; "
+            f"{len(sparse):,} of {len(recent_codes):,} current schemes have fewer than 250 cached NAVs."
+        )
+        if median_rows < 250 or (len(sparse) / len(recent_codes)) > 0.35:
+            return sparse
+        return []
+
     def _stale_scheme_codes(
         self,
         scheme_codes: List[str],
@@ -434,6 +504,7 @@ class NavFetcher:
 
         cache_empty = self.cache.nav_cache_df is None or self.cache.nav_cache_df.empty
         bootstrap_from_amfi = is_full_refresh or cache_empty
+        sparse_history_codes: List[str] = []
 
         if bootstrap_from_amfi:
             print("Bootstrapping NAV history from AMFI bulk reports instead of mfapi.in...")
@@ -448,7 +519,13 @@ class NavFetcher:
             max_cached_date = self._as_iso_date(self.cache.nav_cache_df["NAV_Date"].max())
             stale_codes = self._stale_scheme_codes(scheme_codes, amfi_schemes, scheme_code_set)
             bulk_succeeded = True
-            if stale_codes or (max_cached_date and latest_amfi_date and max_cached_date < effective_end):
+            sparse_history_codes = self._sparse_history_codes(scheme_codes, amfi_schemes, latest_amfi_date)
+            if sparse_history_codes:
+                print(
+                    f"NAV cache history looks incomplete; backfilling {len(sparse_history_codes):,} "
+                    "scheme(s) via mfapi.in..."
+                )
+            elif stale_codes or (max_cached_date and latest_amfi_date and max_cached_date < effective_end):
                 gap_start = max_cached_date or start_str
                 gap_start_dt = datetime.strptime(gap_start, "%Y-%m-%d") + timedelta(days=1)
                 gap_end_dt = datetime.strptime(effective_end, "%Y-%m-%d")
@@ -484,6 +561,8 @@ class NavFetcher:
         mfapi_codes: List[str] = []
         if newly_discovered_codes:
             mfapi_codes.extend(c for c in newly_discovered_codes if c in scheme_code_set)
+        if not bootstrap_from_amfi:
+            mfapi_codes.extend(sparse_history_codes)
 
         if bootstrap_from_amfi:
             covered = set()

@@ -78,6 +78,7 @@ class DataPipeline:
         # Enrich metadata using the FULL history from the cache, independent of the user's start_date filter
         full_history_df = self.nav_fetcher.cache.nav_cache_df
         if not full_history_df.empty:
+            metadata_df = self._fill_missing_start_dates(metadata_df, full_history_df)
             t_enrich = time.time()
             metadata_df = self._enrich_metadata(metadata_df, full_history_df)
             print(f"Metadata enriched (returns, CAGR, SIP & XIRR) in {time.time() - t_enrich:.2f}s")
@@ -107,6 +108,42 @@ class DataPipeline:
         print(f"PIPELINE COMPLETE in {elapsed:.1f}s")
         print("======================================================================")
         return export_ok
+
+    def _fill_missing_start_dates(self, metadata_df: pd.DataFrame, nav_df: pd.DataFrame) -> pd.DataFrame:
+        """Use the earliest cached NAV date when scheme metadata has no start date."""
+        if metadata_df.empty or nav_df.empty or "Scheme_Start_Date" not in metadata_df.columns:
+            return metadata_df
+
+        start = metadata_df["Scheme_Start_Date"]
+        missing = start.isna() | start.astype(str).str.strip().isin(["", "None", "nan", "NaT"])
+        if not missing.any():
+            return metadata_df
+
+        history = nav_df.loc[:, ["Scheme_Code", "NAV_Date"]].copy()
+        history["Scheme_Code"] = history["Scheme_Code"].astype(str)
+        first_nav = history.groupby("Scheme_Code", sort=False)["NAV_Date"].min()
+
+        filled = metadata_df.copy()
+        filled["Scheme_Code"] = filled["Scheme_Code"].astype(str)
+        filled.loc[missing, "Scheme_Start_Date"] = filled.loc[missing, "Scheme_Code"].map(first_nav)
+        recovered = int(missing.sum() - filled["Scheme_Start_Date"].isna().sum())
+        print(f"Filled {recovered:,} missing scheme start dates from NAV history.")
+
+        for rec in filled.loc[missing, ["Scheme_Code", "Scheme_Start_Date"]].to_dict(orient="records"):
+            code = str(rec["Scheme_Code"])
+            cached = self.cache.get_cached_metadata(code)
+            if not cached or not cached.get("processed_metadata") or not rec.get("Scheme_Start_Date"):
+                continue
+            processed = dict(cached["processed_metadata"])
+            processed["Scheme_Start_Date"] = rec["Scheme_Start_Date"]
+            self.cache.update_metadata_cache(
+                code,
+                cached.get("raw_details") or {},
+                cached.get("raw_quote") or {},
+                processed,
+            )
+        self.cache.save_metadata_cache()
+        return filled
 
     def _enrich_metadata(self, metadata_df: pd.DataFrame, nav_df: pd.DataFrame) -> pd.DataFrame:
         # Filter NAV data to only the schemes present in metadata_df to save memory

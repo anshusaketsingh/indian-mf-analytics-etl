@@ -32,7 +32,7 @@ concurrency:
 jobs:
   run-etl:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: write
 
@@ -63,16 +63,28 @@ jobs:
       - name: Seed cache from latest-data release if needed
         if: ${{ github.event.inputs.refresh_mode != 'Full Refresh' }}
         run: |
-          if [ ! -s data/nav_data_cache.parquet ]; then
-            echo "Actions cache miss: seeding from the latest-data GitHub Release."
-            mkdir -p data release-seed
-            curl -fsSL -o release-seed/Indian_MF_Analytics_NAV.parquet \
-              "https://github.com/${{ github.repository }}/releases/download/latest-data/Indian_MF_Analytics_NAV.parquet"
-            curl -fsSL -o release-seed/MutualFund_Metadata.parquet \
-              "https://github.com/${{ github.repository }}/releases/download/latest-data/MutualFund_Metadata.parquet"
-            python scripts/seed_cache_from_release.py --release-dir release-seed --data-dir data
-          else
+          mkdir -p data release-seed
+          if [ -s data/nav_data_cache.parquet ] && [ -s data/scheme_metadata_cache.parquet ] && \
+             python scripts/cache_is_complete.py \
+               --nav data/nav_data_cache.parquet \
+               --metadata data/scheme_metadata_cache.parquet; then
             echo "Using restored incremental Parquet cache."
+            exit 0
+          fi
+          echo "Restored cache is missing or incomplete: checking the latest-data GitHub Release."
+          curl -fsSL -o release-seed/Indian_MF_Analytics_NAV.parquet \
+            "https://github.com/${{ github.repository }}/releases/download/latest-data/Indian_MF_Analytics_NAV.parquet"
+          curl -fsSL -o release-seed/MutualFund_Metadata.parquet \
+            "https://github.com/${{ github.repository }}/releases/download/latest-data/MutualFund_Metadata.parquet"
+          if python scripts/cache_is_complete.py \
+              --nav release-seed/Indian_MF_Analytics_NAV.parquet \
+              --metadata release-seed/MutualFund_Metadata.parquet; then
+            echo "Seeding cache from the complete latest-data release."
+            python scripts/seed_cache_from_release.py --release-dir release-seed --data-dir data
+          elif [ -s data/nav_data_cache.parquet ]; then
+            echo "Release seed is also incomplete; keeping restored cache for pipeline repair."
+          else
+            echo "No complete cache or release seed is available; pipeline will rebuild history."
           fi
 
       - name: Run ETL pipeline (Parquet)
